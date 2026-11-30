@@ -1,3 +1,10 @@
+## Deprecation
+This project has been merged into core as of Lean release v4.35.0 Users are advised to migrate
+their validations setups to these tools as they are the only ones guaranteed to receive further
+security and performance improvements.
+
+## Introduction
+
 A simple declaration exporter for Lean 4 using the [Lean 4 NDJSON export format](./format_ndjson.md)
 
 ## How to Run
@@ -10,7 +17,7 @@ A simple declaration exporter for Lean 4 using the [Lean 4 NDJSON export format]
 lake env <path to lean4export binary> <lean file without .lean suffix>+
 ```
 
-For example, let's assume we're working in the `mathlib4` directory, with the following structure: 
+For example, let's assume we're working in the `mathlib4` directory, with the following structure:
 ```
 |__ mathlib4 (*we are here)
 |__ lean4export
