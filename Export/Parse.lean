@@ -7,6 +7,7 @@ import Std.Data.HashMap
 import Lean.Declaration
 import Std.Internal.Parsec.String
 import Lean.Data.Json.Parser
+import Export.Compat
 
 namespace Export
 
@@ -86,7 +87,7 @@ def addConst (name : Lean.Name) (d : Lean.ConstantInfo) : M Unit := do
 
 @[inline]
 def parseJsonObj (line : String) : M (Std.TreeMap.Raw String Json) := do
-  let .ok (.obj obj) := Json.Parser.anyCore.run line | fail "Expected JSON object"
+  let .ok (.obj obj) := Json.parse line | fail "Expected JSON object"
   return obj
 
 def parseNameStr (json : Json) : M Name := do
@@ -220,6 +221,30 @@ def parseExprStrLit (json : Json) : M Expr := do
   let .str strVal := json | fail s!"Expr.lit strVal invalid"
   return .lit (.strVal strVal)
 
+/-- Decodes a string of hexadecimal digits, two per byte. -/
+def bytesOfHex? (s : String) : Option ByteArray := Id.run do
+  let digit (c : Char) : Option UInt8 :=
+    if '0' ≤ c && c ≤ '9' then some (c.toNat - 48).toUInt8
+    else if 'a' ≤ c && c ≤ 'f' then some (c.toNat - 87).toUInt8
+    else none
+  let cs := s.toList.toArray
+  if cs.size % 2 != 0 then return none
+  let mut b := ByteArray.emptyWithCapacity (cs.size / 2)
+  for i in [0:cs.size / 2] do
+    let some hi := digit cs[2 * i]! | return none
+    let some lo := digit cs[2 * i + 1]! | return none
+    b := b.push (hi * 16 + lo)
+  return some b
+
+if_const Lean.Literal.byteArrayVal then
+def parseExprByteArrayLit (json : Json) : M Expr := do
+  let .str hex := json | fail s!"Expr.lit byteArrayVal invalid"
+  let some b := bytesOfHex? hex | fail s!"Expr.lit byteArrayVal invalid"
+  return .lit (.byteArrayVal b)
+else
+def parseExprByteArrayLit (_json : Json) : M Expr :=
+  fail s!"Expr.lit byteArrayVal needs Lean v4.38.0 or later"
+
 def parseExprMdata (json : Json) : M Expr := do
   let .obj data := json | fail s!"Expr.mdata invalid"
   let some (.num (exprIdx : Nat)) := data["expr"]? | fail s!"Expr.mdata invalid"
@@ -328,6 +353,27 @@ def parseQuotInfo (data : Std.TreeMap.Raw String Json) : M Unit := do
 
   addConst name <| .quotInfo { name, levelParams, type, kind }
 
+if_const Lean.InductiveVal.isReflexive then
+/-- Reads the flags of an inductive type, and builds its `InductiveVal`. -/
+def mkInductiveVal (json : Json) (name : Name) (levelParams : List Name) (type : Expr)
+    (numParams numIndices : Nat) (all ctors : List Name) (numNested : Nat) (isRec isUnsafe : Bool) :
+    Except String InductiveVal := do
+  let isReflexive ← json.getObjValAs? Bool "isReflexive"
+  return { name, levelParams, type, numParams, numIndices, all, ctors, numNested, isRec, isUnsafe,
+           isReflexive }
+else
+/-- Reads the flags of an inductive type (format 3.2.0), and builds its `InductiveVal`. -/
+def mkInductiveVal (json : Json) (name : Name) (levelParams : List Name) (type : Expr)
+    (numParams numIndices : Nat) (all ctors : List Name) (numNested : Nat) (isRec isUnsafe : Bool) :
+    Except String InductiveVal := do
+  let isImpredicative ← json.getObjValAs? Bool "isImpredicative"
+  let isK ← json.getObjValAs? Bool "isK"
+  let hasProjections ← json.getObjValAs? Bool "hasProjections"
+  let hasEta ← json.getObjValAs? Bool "hasEta"
+  let hasLargeElim ← json.getObjValAs? Bool "hasLargeElim"
+  return { name, levelParams, type, numParams, numIndices, all, ctors, numNested, isRec, isUnsafe,
+           isImpredicative, isK, hasProjections, hasEta, hasLargeElim }
+
 def parseInductInfo (json : Json) : M Unit := do
   let .obj data := json | fail "inductInfo invalid: Expected JSON object"
   let some (.num (nameIdx : Nat)) := data["name"]? | fail s!"inductInfo invalid"
@@ -340,7 +386,6 @@ def parseInductInfo (json : Json) : M Unit := do
   let some (.num (numNested : Nat)) := data["numNested"]? | fail s!"inductInfo invalid"
   let some (.bool isRec) := data["isRec"]? | fail s!"inductInfo invalid"
   let some (.bool isUnsafe) := data["isUnsafe"]? | fail s!"inductInfo invalid"
-  let some (.bool isReflexive) := data["isReflexive"]? | fail s!"inductInfo invalid"
 
   let name ← getName nameIdx
   let levelParams ← getNameList levelParamsIdxs
@@ -348,19 +393,10 @@ def parseInductInfo (json : Json) : M Unit := do
   let all ← getNameList allIdxs
   let ctors ← getNameList ctorsIdxs
 
-  addConst name <| .inductInfo {
-    name,
-    levelParams,
-    type,
-    numParams,
-    numIndices,
-    all,
-    ctors,
-    numNested,
-    isRec,
-    isUnsafe,
-    isReflexive,
-  }
+  let .ok val := mkInductiveVal json name levelParams type numParams numIndices all ctors numNested
+      isRec isUnsafe
+    | fail s!"inductInfo invalid"
+  addConst name <| .inductInfo val
 
 def parseCtorInfo (json : Json) : M Unit := do
   let .obj data := json | fail s!"ctorInfo invalid"
@@ -466,6 +502,7 @@ def parseItem (line : String) : M Unit := do
   | [("ie", .num (idx : Nat)),("proj", data)] =>   addExpr idx <| ← parseExprProj data
   | [("ie", .num (idx : Nat)),("natVal", data)] => addExpr idx <| ← parseExprNatLit data
   | [("ie", .num (idx : Nat)),("strVal", data)] => addExpr idx <| ← parseExprStrLit data
+  | [("byteArrayVal", data),("ie", .num (idx : Nat))] => addExpr idx <| ← parseExprByteArrayLit data
   | [("ie", .num (idx : Nat)),("mdata", data)] => addExpr idx <| ← parseExprMdata data
   | [("axiom", .obj data)] => parseAxiomInfo data
   | [("def", .obj data)] => parseDefnInfo data
