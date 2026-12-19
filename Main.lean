@@ -9,7 +9,7 @@ def main (args : List String) : IO Unit := do
   let env ← importModules imports {}
   let constants := match constants.tail? with
     | some cs => cs.map fun c => Syntax.decodeNameLit ("`" ++ c) |>.get!
-    | none    => env.constants.toList.map Prod.fst |>.filter (!·.isInternal)
+    | none    => env.constants.toList.map Prod.fst |>.filter (!skipInternalConstants || !·.isInternal)
   M.run env do
     let _ ← initState env opts
     dumpMetadata

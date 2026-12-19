@@ -14,3 +14,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: leanprover/lean-action@v1
+
+  # lean-action's `nanoda` option and other scripts build this repository's HEAD with their own
+  # `lean-toolchain`, so HEAD must keep building on the latest stable release too.
+  build-stable:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+      - run: echo "leanprover/lean4:v4.37.1" > lean-toolchain
+      - uses: leanprover/lean-action@v1
+        with:
+          test: false

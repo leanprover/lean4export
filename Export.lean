@@ -1,5 +1,6 @@
 import Lean
 import Std.Data.HashMap.Basic
+import Export.Compat
 
 open Lean
 open Std (HashMap)
@@ -28,6 +29,57 @@ def Lean.DefinitionSafety.toJson : DefinitionSafety → Json
 
 def Lean.KVMap.toJson (kvs: Lean.KVMap) : Json :=
   .mkObj <| kvs.entries.map (fun (k, v) => (k.toString, reprStr v))
+
+/-- The bytes of `b` as lowercase hexadecimal digits, two per byte, as core's `leanexport` writes them. -/
+def hexOfBytes (b : ByteArray) : String := Id.run do
+  let hexDigit (n : UInt8) : Char := if n < 10 then Char.ofNat (48 + n.toNat) else Char.ofNat (87 + n.toNat)
+  let mut s := ""
+  for x in b.toList do
+    s := (s.push (hexDigit (x / 16))).push (hexDigit (x % 16))
+  return s
+
+if_const Lean.Literal.byteArrayVal then
+/--
+The JSON of a literal, and the constants it depends on, in the order they are exported.
+This matches core's `leanexport` from Lean v4.38.0 on.
+-/
+def literalJson : Literal → List Name × Json
+  | .natVal i => ([``Nat], .mkObj [("natVal", s!"{i}")])
+  -- `s.1` reduces to a byte array literal
+  | .strVal s => ([``Char.ofNat, ``String.ofList, ``String, ``ByteArray, ``UInt8.ofNat],
+      .mkObj [("strVal", s)])
+  -- `b.1` reduces to `Array.mk [UInt8.ofNat …]`
+  | .byteArrayVal b => ([``ByteArray, ``UInt8.ofNat], .mkObj [("byteArrayVal", hexOfBytes b)])
+else
+/-- The JSON of a literal, and the constants it depends on, in the order they are exported. -/
+def literalJson : Literal → List Name × Json
+  | .natVal i => ([``Nat], .mkObj [("natVal", s!"{i}")])
+  | .strVal s => ([``Char.ofNat, ``String.ofList], .mkObj [("strVal", s)])
+
+if_const Lean.InductiveVal.isReflexive then
+/-- The flags of an inductive type in the export. -/
+def inductiveFlags (v : InductiveVal) : List (String × Json) :=
+  [("isReflexive", v.isReflexive)]
+else
+/-- The flags of an inductive type in the export (format 3.2.0, Lean v4.38.0 on). -/
+def inductiveFlags (v : InductiveVal) : List (String × Json) :=
+  [("isImpredicative", v.isImpredicative), ("isK", v.isK), ("hasProjections", v.hasProjections),
+   ("hasEta", v.hasEta), ("hasLargeElim", v.hasLargeElim)]
+
+if_const Lean.InductiveVal.isReflexive then
+/-- The export format version: 3.2.0 from Lean v4.38.0 on, which added the inductive flags. -/
+def formatVersion : String := "3.1.0"
+else
+def formatVersion : String := "3.2.0"
+
+if_const Lean.InductiveVal.isReflexive then
+/--
+Whether exporting a whole environment skips internal constants. Core's `leanexport` stopped
+skipping them in Lean v4.38.0 (lean4#17007).
+-/
+def skipInternalConstants : Bool := true
+else
+def skipInternalConstants : Bool := false
 
 structure Context where
   env : Environment
@@ -166,8 +218,10 @@ partial def dumpExprAux (e : Expr) : M Nat := do
         ])
       ]
     | .bvar i => return .mkObj [("bvar", i)]
-    | .lit (.natVal i) => dumpNatDeps; return .mkObj [("natVal", s!"{i}")]
-    | .lit (.strVal s) => dumpStrDeps; return .mkObj [("strVal", s)]
+    | .lit l =>
+      let (deps, json) := literalJson l
+      dumpDeps deps
+      return json
     | .sort l => return .mkObj [("sort", ← dumpLevel l)]
     | .const n us => return .mkObj [
       ("const", .mkObj [
@@ -214,17 +268,10 @@ partial def dumpExprAux (e : Expr) : M Nat := do
       ])
     ]
 where
-  dumpNatDeps : M Unit := do
-    let nat := ``Nat
-    if (!(← get).visitedConstants.contains nat) && ((← read).env.find? nat).isSome
-    then dumpConstant nat
-  dumpStrDeps : M Unit := do
-    let charOfNat := ``Char.ofNat
-    if (!(← get).visitedConstants.contains charOfNat) && ((← read).env.find? charOfNat).isSome
-    then dumpConstant charOfNat
-    let stringOfList := ``String.ofList
-    if (!(← get).visitedConstants.contains stringOfList) && ((← read).env.find? stringOfList).isSome
-    then dumpConstant stringOfList
+  dumpDeps (names : List Name) : M Unit := do
+    for n in names do
+      if (!(← get).visitedConstants.contains n) && ((← read).env.find? n).isSome
+      then dumpConstant n
 
 partial def dumpExpr (e : Expr) : M Nat := do
     let aux (e : Expr) : M Expr := do
@@ -348,7 +395,7 @@ partial def dumpConstant (c : Name) : M Unit := do
         dumpDeps rule.rhs
 
     let inductiveValsJson ← indVals.mapM <| fun indVal => do
-      pure <| Json.mkObj [
+      pure <| Json.mkObj <| ([
           ("name", ← dumpName indVal.name),
           ("levelParams", ← dumpUparams indVal.levelParams),
           ("type", ← dumpExpr indVal.type),
@@ -358,9 +405,8 @@ partial def dumpConstant (c : Name) : M Unit := do
           ("ctors", ← dumpNames indVal.ctors),
           ("numNested", indVal.numNested),
           ("isRec", indVal.isRec),
-          ("isReflexive", indVal.isReflexive),
           ("isUnsafe", indVal.isUnsafe),
-      ]
+      ] : List (String × Json)) ++ inductiveFlags indVal
     let ctorValsJson ← ctorVals.mapM <| fun ctorVal => do
       pure <| Json.mkObj [
           ("name", ← dumpName ctorVal.name),
@@ -420,10 +466,10 @@ def exportMetadata : Json :=
   ]
   let exporterMeta := Json.mkObj [
     ("name", "lean4export"),
-    ("version", "3.1.0")
+    ("version", formatVersion)
   ]
   let formatMeta := Json.mkObj [
-    ("version", "3.1.0")
+    ("version", formatVersion)
   ]
 
   Json.mkObj [
